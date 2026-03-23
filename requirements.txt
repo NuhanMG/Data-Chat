@@ -1,135 +1,45 @@
 # ==============================================================================
 # Python Version: 3.12.7
-# All libraries below are compatible with Python 3.12.7
+# All libraries below are tested and compatible with Python 3.12.7
 # ==============================================================================
 
 # ==============================================================================
-# CORE DATA PROCESSING - CURRENT
+# CORE DATA PROCESSING
 # ==============================================================================
-pandas>=2.0.0              # Data manipulation and analysis (current)
-numpy>=1.26.0              # Numerical computing (Python 3.12 requires >= 1.26)
-openpyxl>=3.1.0            # Excel file support (.xlsx)
-xlrd>=2.0.0                # Excel file support (legacy .xls)
-pyarrow>=14.0.0            # Columnar data format (pandas optimization)
-fastparquet>=2023.10.0     # Parquet file support
+pandas==2.2.3              # Data manipulation and analysis
+numpy==1.26.4              # Numerical computing (Python 3.12 compatible)
+dask==2024.12.1            # Parallel computing for large datasets
+dask[dataframe]==2024.12.1 # Dask DataFrame support
 
 # ==============================================================================
 # LANGCHAIN & LLM FRAMEWORK
 # ==============================================================================
-langchain>=0.3.14           # LangChain core framework
-langchain-core>=0.3.29      # LangChain core abstractions
-langchain-community>=0.3.14  # Community integrations (SQLDatabase, tools)
-langchain-ollama>=0.2.2    # Ollama integration for local LLMs
-langchain-openai>=0.0.5    # OpenAI integration (future cloud deployment)
-pydantic>=2.5.0            # Data validation and parsing (Python 3.12 compatible)
-pydantic-core>=2.0.0       # Pydantic core dependency
+langchain==0.3.14          # LangChain core framework
+langchain-core==0.3.29     # LangChain core abstractions
+langchain-community==0.3.14  # Community integrations (SQLDatabase, tools)
+langchain-ollama==0.2.2    # Ollama integration for local LLMs
+pydantic==2.10.5           # Data validation and parsing (Python 3.12 compatible)
+pydantic-core==2.27.2      # Pydantic core dependency
 
 # ==============================================================================
 # VECTOR DATABASES
 # ==============================================================================
-chromadb>=0.4.0            # Vector database for metadata storage (current)
-chroma-hnswlib>=0.7.0      # HNSW implementation for ChromaDB
+chromadb==0.5.23           # Vector database for metadata storage
+chroma-hnswlib==0.7.6      # HNSW implementation for ChromaDB
 
 # ==============================================================================
-# RAG EVALUATION & TESTING
+# VISUALIZATION
 # ==============================================================================
-ragas>=0.1.0               # RAG evaluation framework
-deepeval>=0.20.0           # LLM evaluation framework
-langsmith>=0.0.87          # LangChain tracing and evaluation
-trulens-eval>=0.19.0       # TruLens for RAG evaluation
-
-# ==============================================================================
-# VISUALIZATION - CURRENT & FUTURE
-# ==============================================================================
-# Current: Plotly
-plotly>=5.14.0             # Interactive visualizations (current)
+plotly==5.24.1             # Interactive visualizations
 
 # ==============================================================================
 # USER INTERFACE
 # ==============================================================================
-gradio              # Web UI framework (current)
+gradio==5.9.1              # Web UI framework
 
 # ==============================================================================
-# DATABASE CONNECTORS & ORM
+# CONFIGURATION & UTILITIES
 # ==============================================================================
-sqlalchemy>=2.0.0          # SQL toolkit and ORM
-psycopg2-binary>=2.9.9     # PostgreSQL adapter
-pymongo>=4.6.0             # MongoDB driver
-redis>=5.0.0               # Redis client
-motor>=3.3.0               # Async MongoDB driver
-asyncpg>=0.29.0            # Async PostgreSQL driver
-aiomysql>=0.2.0            # Async MySQL driver
-clickhouse-driver>=0.2.6   # ClickHouse driver
-
-# ==============================================================================
-# API DEVELOPMENT & PRODUCTION
-# ==============================================================================
-fastapi>=0.109.0           # Modern async web framework
-pydantic-settings>=2.1.0   # Settings management
-python-multipart>=0.0.6    # Multipart form data parsing
-
-# ==============================================================================
-# TESTING & QUALITY ASSURANCE
-# ==============================================================================
-pytest>=7.4.0              # Testing framework
-pytest-asyncio>=0.21.0     # Async testing support
-pytest-cov>=4.1.0          # Coverage plugin
-pytest-mock>=3.12.0        # Mocking support
-hypothesis>=6.92.0         # Property-based testing
-locust>=2.20.0             # Load testing
-faker>=22.0.0              # Fake data generation
-
-
-# ==============================================================================
-# CACHING & PERFORMANCE
-# ==============================================================================
-cachetools>=5.3.0          # Caching utilities
-diskcache>=5.6.0           # Disk-based cache
-joblib>=1.3.0              # Lightweight pipelining
-dask>=2024.1.0             # Parallel computing (pandas-like)
-dask[distributed]>=2024.1.0  # Distributed computing
-
-# ==============================================================================
-# MACHINE LEARNING & NLP
-# ==============================================================================
-scikit-learn>=1.4.0        # Machine learning library
-sentence-transformers>=2.2.2  # Sentence embeddings
-transformers>=4.37.0       # Hugging Face transformers
-tokenizers>=0.15.0         # Fast tokenizers
-torch>=2.1.0               # PyTorch (for ML models)
-# tensorflow>=2.15.0       # TensorFlow (alternative to PyTorch)
-spacy>=3.7.0               # NLP library
-nltk>=3.8.1                # Natural language toolkit
-textstat>=0.7.3            # Text statistics
-
-# ==============================================================================
-# CONFIGURATION & SECRETS MANAGEMENT
-# ==============================================================================
-python-dotenv>=1.0.0       # Environment variable management (current)
-pyyaml>=6.0.1              # YAML parser
-toml>=0.10.2               # TOML parser
-configparser>=6.0.0        # Configuration file parser
-hvac>=2.1.0                # HashiCorp Vault client
-
-# ==============================================================================
-# UTILITIES & HELPERS
-# ==============================================================================
-requests>=2.31.0           # HTTP library (current)
-tqdm>=4.66.0               # Progress bars
-click>=8.1.0               # CLI creation tool
-typer>=0.9.0               # Modern CLI framework
-rich>=13.7.0               # Rich text and formatting
-colorama>=0.4.6            # Cross-platform colored terminal
-python-dateutil>=2.8.2     # Date/time utilities
-arrow>=1.3.0               # Better datetime handling
-pytz>=2024.1               # Timezone definitions
-humanize>=4.9.0            # Human-friendly data formatting
-validators>=0.22.0         # Data validation
-
-# ==============================================================================
-# LINUX-SPECIFIC UTILITIES
-# ==============================================================================
-psutil>=5.9.0              # System and process utilities
-supervisor>=4.2.5          # Process control system
-# systemd-python>=235      # Systemd integration (optional, may need compilation on some systems)
+python-dotenv==1.0.1       # Environment variable management
+requests==2.32.3           # HTTP library
 

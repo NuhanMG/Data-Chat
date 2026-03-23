@@ -6,10 +6,21 @@ from typing import Any, Dict, List, Optional, Tuple
 import json
 import requests
 from enum import Enum
+from concurrent.futures import ThreadPoolExecutor
+import time
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+
+# Dask integration for large datasets
+from dataframe_factory import (
+    from_sql, 
+    ensure_pandas, 
+    DataFrameFactory, 
+    UnifiedDataFrame,
+    get_backend_name
+)
 
 from dotenv import load_dotenv
 from langchain_core.prompts import PromptTemplate
@@ -24,6 +35,7 @@ import chromadb
 from chromadb.config import Settings 
 
 from conversation_manager import ConversationState, Message, DataContext, VisualizationRecord
+from domain_config import DomainConfigManager, get_domain_manager
 
 load_dotenv()
 
@@ -105,12 +117,24 @@ class QueryAgentEnhanced:
         self.max_data_contexts = max_data_contexts
         
         # Performance caches
-        self._metadata_cache = {}
+        self._metadata_cache = {}  # Metadata retrieval cache
+        self._embedding_cache = {}  # Embedding cache (semantic)
+        self._sql_validation_cache = {}  # SQL validation cache
         self._ollama_connection_verified = False
+        
+        # Parallel processing setup
+        self._executor = ThreadPoolExecutor(max_workers=3)
+        logger.info("✅ Parallel processing enabled (3 workers)")
         
         # Initialize connections
         self.conn = sqlite3.connect(source_db_path, check_same_thread=False)
-        self.db = SQLDatabase.from_uri(f"sqlite:///{source_db_path}")
+        
+        # Create SQLAlchemy engine for LangChain SQLDatabase
+        # Use sample_rows_in_table_info=0 to prevent datetime parsing errors
+        # when SQLite has DATE columns with space-separated datetime values
+        from sqlalchemy import create_engine
+        engine = create_engine(f"sqlite:///{source_db_path}")
+        self.db = SQLDatabase(engine=engine, sample_rows_in_table_info=0)
         
         # Initialize ChromaDB and vector database
         self._setup_vector_database()
@@ -118,6 +142,12 @@ class QueryAgentEnhanced:
         # Load metadata from vector database
         self.table_metadata = self._load_table_metadata()
         self.column_metadata = self._load_column_metadata()
+        
+        # Initialize domain configuration (auto-detects term mappings, relationships, date columns)
+        self.domain_manager = DomainConfigManager(source_db_path)
+        logger.info(f"Domain config initialized: {len(self.domain_manager.config.term_to_column)} term mappings, "
+                   f"{len(self.domain_manager.config.date_columns)} date columns, "
+                   f"{len(self.domain_manager.config.relationships)} table relationships")
         
         # Initialize LLM
         try:
@@ -127,8 +157,7 @@ class QueryAgentEnhanced:
                 temperature=temperature,
                 num_ctx=4096,
                 num_predict=1024, # (sql + answer)
-                repeat_penalty=1.1,
-                timeout=120
+                repeat_penalty=1.1
             )
             logger.info(f"Successfully initialized Ollama with model: {llm_model}")
         except Exception as e:
@@ -328,6 +357,25 @@ class QueryAgentEnhanced:
             logger.error("Please ensure Ollama is running with: ollama serve")
             return False
 
+    def _execute_parallel(self, tasks: List[callable]) -> List[Any]:
+        """
+        Execute multiple tasks in parallel using ThreadPoolExecutor.
+        
+        Args:
+            tasks: List of callable functions to execute
+            
+        Returns:
+            List of results in same order as tasks
+        """
+        try:
+            futures = [self._executor.submit(task) for task in tasks]
+            results = [future.result() for future in futures]
+            return results
+        except Exception as e:
+            logger.error(f"Parallel execution error: {e}")
+            # Fallback to sequential execution
+            return [task() for task in tasks]
+    
     def _parse_with_fallback(self, response_text: str, parser, fallback_data: dict = None):
         """Parse LLM response with fallback mechanism for better JSON handling"""
         try:
@@ -389,8 +437,8 @@ class QueryAgentEnhanced:
             confidence=0.8
         )
 
-    def _build_context_prompt(self, question: str, intent: IntentAnalysis) -> str:
-        """Build context-aware prompt including relevant conversation history"""
+    def _build_context_prompt(self, question: str, intent: IntentAnalysis, selected_tables: Optional[List[str]] = None) -> str:
+        """Build context-aware prompt including relevant conversation history, schema, and dashboard hints"""
         
         base_context = []
         
@@ -407,20 +455,72 @@ class QueryAgentEnhanced:
         # Add data context information
         if self.conversation_state.data_contexts:
             latest_context = self.conversation_state.data_contexts[-1]
-            base_context.append(f"\nCurrent data context:")
+            base_context.append("\nCurrent data context:")
             base_context.append(f"  Columns available: {', '.join(latest_context.columns)}")
             base_context.append(f"  Row count: {latest_context.row_count}")
         
         # Build context string
         context_str = "\n".join(base_context) if base_context else "No previous context"
         
-        return f"""Context from conversation:
+        # Get explicit database schema with sample values
+        explicit_schema = self._get_explicit_schema_for_prompt()
+        
+        # Detect grouped visualization patterns
+        grouped_pattern = self._detect_grouped_viz_pattern(question)
+        
+        # 🎯 Smart Prompt Engineering: Dashboard-friendly query hints
+        viz_keywords = ['show', 'visualize', 'chart', 'graph', 'plot', 'compare', 'trend', 'dashboard', 'display']
+        is_viz_request = any(kw in question.lower() for kw in viz_keywords)
+        
+        dashboard_hints = ""
+        if is_viz_request:
+            dashboard_hints = """
+
+ IMPORTANT - Dashboard Visualization Guidelines:
+- For charts/visualizations, use aggregation (GROUP BY, SUM, COUNT, AVG) to produce summarized data
+- Avoid SELECT * - always select specific columns needed for visualization
+- Use LIMIT if returning raw records (max 10000 rows for charts)
+- Prefer aggregating by: region, category, time_period, department, or other meaningful dimensions
+- Good dashboard queries return 5-100 rows of aggregated/summarized data"""
+        
+        # Add grouped visualization hints if detected
+        grouped_hints = ""
+        if grouped_pattern:
+            grouped_hints = self._get_grouped_viz_sql_hints(question, grouped_pattern)
+            logger.info(f"Detected grouped visualization pattern: {grouped_pattern}")
+        
+        # Get domain-specific context (term mappings, relationships, date hints)
+        domain_context = self.domain_manager.get_full_context()
+        
+        # Expand question with term mappings
+        expanded_question, expansions = self.domain_manager.expand_question(question)
+        if expansions:
+            logger.info(f"Expanded terms: {list(expansions.keys())}")
+
+        # Table restriction (when user selects specific tables in the UI)
+        table_restriction = ""
+        if selected_tables:
+            table_restriction = f"\n\n⚠️ TABLE RESTRICTION: Only use these tables: {', '.join(selected_tables)}. Do NOT query any other tables."
+            logger.info(f"Table restriction applied: {selected_tables}")
+
+        return f"""DATABASE SCHEMA (use EXACT column names and values from here):
+{explicit_schema}
+{domain_context}
+{table_restriction}
+
 {context_str}
+{dashboard_hints}
+{grouped_hints}
 
-Current question with intent [{intent.intent}]:
-{question}
+QUESTION: {expanded_question}
 
-Generate appropriate SQL query considering the conversation context."""
+INSTRUCTIONS:
+1. Use EXACT column names from the schema above
+2. Use EXACT sample values shown for filtering (e.g., gender = 'Female', not 'female')
+3. For visualization requests, always use COUNT(*) or SUM() with GROUP BY
+4. If JOINing tables, use the relationship hints provided
+5. For date queries, use the date functions shown above
+6. Return ONLY the SQL query, no explanations"""
 
     def _check_previous_reference(self, question: str) -> Tuple[bool, Optional[pd.DataFrame]]:
         """Check if question references previous data and return it if available"""
@@ -463,6 +563,154 @@ Generate appropriate SQL query considering the conversation context."""
             logger.error(f"Failed to load table schema: {e}")
             self._table_schema_cache = {}
         return self._table_schema_cache
+
+    def _get_explicit_schema_for_prompt(self) -> str:
+        """
+        Generate explicit schema information with sample values for LLM prompts.
+        This helps the LLM understand exact column names and valid values.
+        """
+        cache_key = "_explicit_schema_cache"
+        if hasattr(self, cache_key) and getattr(self, cache_key):
+            return getattr(self, cache_key)
+        
+        schema_parts = []
+        try:
+            cursor = self.conn.cursor()
+            tables = cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            
+            for (table_name,) in tables:
+                # Get columns with types
+                cols = cursor.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+                
+                # Get row count
+                row_count = cursor.execute(f"SELECT COUNT(*) FROM '{table_name}'").fetchone()[0]
+                
+                schema_parts.append(f"TABLE: {table_name} ({row_count:,} rows)")
+                schema_parts.append("COLUMNS:")
+                
+                for col in cols:
+                    col_name = col[1]
+                    col_type = col[2] or "TEXT"
+                    
+                    # Get sample values for non-numeric columns
+                    sample_values = ""
+                    if "INT" not in col_type.upper() and "REAL" not in col_type.upper() and "FLOAT" not in col_type.upper():
+                        try:
+                            unique_vals = cursor.execute(
+                                f'SELECT DISTINCT "{col_name}" FROM \'{table_name}\' WHERE "{col_name}" IS NOT NULL LIMIT 8'
+                            ).fetchall()
+                            vals = [str(v[0]) for v in unique_vals if v[0] is not None]
+                            if vals:
+                                sample_values = f" → Values: {vals}"
+                        except Exception:
+                            pass
+                    
+                    schema_parts.append(f"  - {col_name} ({col_type}){sample_values}")
+                
+                schema_parts.append("")
+            
+            result = "\n".join(schema_parts)
+            setattr(self, cache_key, result)
+            return result
+            
+        except Exception as e:
+            logger.error(f"Failed to generate explicit schema: {e}")
+            return "Schema information unavailable"
+
+    def _detect_grouped_viz_pattern(self, question: str) -> Optional[Dict[str, Any]]:
+        """
+        Detect if question asks for grouped visualization (e.g., "show X by Y with Z as columns").
+        Returns pattern info with suggested SQL structure.
+        """
+        q_lower = question.lower()
+        
+        # Pattern: "show/display <metric> by <group1> and/with <group2>"
+        # Pattern: "<something> as columns" or "<something> as rows"
+        patterns = [
+            # "X count by Y with/and Z as columns"
+            (r'(\w+)\s+count.*?by\s+(\w+).*?(?:with|and)\s+(\w+).*?as\s+columns?', 'grouped_bar'),
+            # "show X where Y grouped by Z"
+            (r'show.*?(\w+).*?(?:group|by)\s+(\w+)', 'grouped'),
+            # "compare X across Y"
+            (r'compare\s+(\w+).*?(?:across|by)\s+(\w+)', 'comparison'),
+        ]
+        
+        # Check for visualization with grouping keywords
+        viz_keywords = ['show', 'display', 'chart', 'graph', 'plot', 'visualize']
+        group_keywords = ['by', 'grouped', 'across', 'per', 'for each']
+        column_keywords = ['as columns', 'as rows', 'columns for', 'rows for']
+        
+        has_viz = any(kw in q_lower for kw in viz_keywords)
+        has_group = any(kw in q_lower for kw in group_keywords)
+        has_column_spec = any(kw in q_lower for kw in column_keywords)
+        
+        if has_viz and (has_group or has_column_spec):
+            # Get schema to find relevant columns
+            schema = self._get_table_schema()
+            
+            # Find columns mentioned in question
+            all_columns = []
+            for table_cols in schema.values():
+                all_columns.extend([col['name'] for col in table_cols])
+            
+            mentioned_cols = self._find_columns_in_question(question, all_columns)
+            
+            return {
+                'is_grouped_viz': True,
+                'has_column_spec': has_column_spec,
+                'mentioned_columns': [col for col, _ in mentioned_cols],
+                'chart_type': 'multiple_bar' if has_column_spec else 'bar'
+            }
+        
+        return None
+
+    def _get_grouped_viz_sql_hints(self, question: str, pattern_info: Dict[str, Any]) -> str:
+        """Generate SQL hints for grouped visualization queries."""
+        
+        hints = """
+🎯 GROUPED VISUALIZATION SQL GUIDELINES:
+This question requires aggregated data with grouping. Follow these patterns:
+
+PATTERN 1 - Count by two categories (for grouped bar chart):
+```sql
+SELECT category1, category2, COUNT(*) AS count
+FROM table
+WHERE <filters>
+GROUP BY category1, category2
+ORDER BY category1, count DESC
+```
+
+PATTERN 2 - Using CASE WHEN for custom groupings:
+```sql
+SELECT 
+    group_column,
+    CASE WHEN condition THEN 'Label1' ELSE 'Label2' END AS category,
+    COUNT(*) AS count
+FROM table
+WHERE <filters>
+GROUP BY group_column, category
+```
+
+PATTERN 3 - Pivot-style with CASE (columns as categories):
+```sql
+SELECT 
+    main_category,
+    SUM(CASE WHEN sub_category = 'Value1' THEN 1 ELSE 0 END) AS value1_count,
+    SUM(CASE WHEN sub_category = 'Value2' THEN 1 ELSE 0 END) AS value2_count
+FROM table
+WHERE <filters>
+GROUP BY main_category
+```
+
+IMPORTANT:
+- Always use COUNT(*) or SUM() for aggregation
+- GROUP BY all non-aggregated columns
+- Use descriptive column aliases
+- Filter with WHERE before grouping
+"""
+        return hints
 
     def _find_columns_in_question(self, question: str, columns: List[str]) -> List[Tuple[str, int]]:
         """Return columns whose names appear in the question along with their positions"""
@@ -602,7 +850,8 @@ Generate appropriate SQL query considering the conversation context."""
     def answer_question_with_context(
         self,
         question: str,
-        reuse_data: bool = False
+        reuse_data: bool = False,
+        selected_tables: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
         Answer question with conversation context awareness
@@ -610,6 +859,7 @@ Generate appropriate SQL query considering the conversation context."""
         Args:
             question: User's natural language question
             reuse_data: If True, try to reuse previous DataFrame instead of querying
+            selected_tables: Optional list of table names to restrict SQL generation to
         
         Returns:
             Dictionary containing answer, data, visualization, and context info
@@ -637,7 +887,7 @@ Generate appropriate SQL query considering the conversation context."""
                     result = self._process_with_existing_data(question, prev_df)
             else:
                 # Generate new query
-                result = self._process_new_query(question, intent)
+                result = self._process_new_query(question, intent, selected_tables=selected_tables)
             
             # Step 4: Update conversation state
             self._update_conversation_state(question, result, intent)
@@ -667,7 +917,7 @@ Generate appropriate SQL query considering the conversation context."""
             
             return error_result
 
-    def _process_new_query(self, question: str, intent: IntentAnalysis) -> Dict[str, Any]:
+    def _process_new_query(self, question: str, intent: IntentAnalysis, selected_tables: Optional[List[str]] = None) -> Dict[str, Any]:
         """Process a new database query with retry logic"""
         
         # Test Ollama connection first
@@ -683,7 +933,7 @@ Generate appropriate SQL query considering the conversation context."""
             return specialized_result
         
         # Build context-aware prompt
-        context_prompt = self._build_context_prompt(question, intent)
+        context_prompt = self._build_context_prompt(question, intent, selected_tables=selected_tables)
         
         # Get metadata from vector DB
         metadata_str = self._retrieve_metadata(question)
@@ -708,18 +958,63 @@ Generate appropriate SQL query considering the conversation context."""
         # Validate and fix tables
         final_sql = self._validate_and_fix_tables(final_sql)
         
+        # 🛡️ Apply safety guardrails for large datasets
+        final_sql = self._add_safety_limits(final_sql, question)
+        
+        # 🛡️ Validate result size before execution - with smart regeneration
+        validation = self._validate_result_size(final_sql)
+        if not validation['safe']:
+            # Try to regenerate with aggregation hints instead of failing
+            logger.warning(f"⚠️ Query too large ({validation['estimated_rows']:,} rows), attempting regeneration with aggregation")
+            
+            aggregation_prompt = f"""The previous SQL query will return {validation['estimated_rows']:,} rows, which is too large for a dashboard visualization.
+
+Original question: {question}
+Previous SQL: {final_sql}
+
+Please regenerate the SQL with aggregation (GROUP BY, SUM, COUNT, AVG) to reduce result size.
+For dashboard visualizations, aggregate by time period, category, product, region, or other meaningful dimensions.
+Return ONLY the SQL query, no explanations."""
+            
+            try:
+                response = self.llm.invoke(aggregation_prompt)
+                regenerated_sql = self._clean_sql(response.content)
+                regenerated_sql = self._validate_and_fix_tables(regenerated_sql)
+                
+                # Validate regenerated query
+                revalidation = self._validate_result_size(regenerated_sql)
+                if revalidation['safe']:
+                    final_sql = regenerated_sql
+                    logger.info(f"✅ Regenerated SQL reduces result to {revalidation['estimated_rows']:,} rows")
+                else:
+                    logger.warning("⚠️ Regeneration still too large, adding LIMIT 100000 as fallback")
+                    final_sql = final_sql.rstrip(';') + ' LIMIT 100000'
+            except Exception as e:
+                logger.error(f"Failed to regenerate SQL with aggregation: {e}")
+                # Fallback: add a LIMIT to prevent memory crash
+                final_sql = final_sql.rstrip(';') + ' LIMIT 100000'
+                logger.info("📌 Added LIMIT 100000 as fallback safety measure")
+        
         if final_sql != sql_query:
             logger.info("SQL was modified during validation")
             logger.info(f"Final SQL: {final_sql}")
         
         logger.info(f"Generated SQL: {final_sql}")
         
-        # Execute query with one automatic regeneration pass if execution fails
+        # Execute query with automatic Pandas/Dask routing based on data size
         df = None
         execution_error = None
         for exec_attempt in range(2):
             try:
-                df = pd.read_sql_query(final_sql, self.conn)
+                df = from_sql(final_sql, self.conn)
+                logger.info(f"📊 DataFrame backend: {get_backend_name(df)}")
+                
+                #  OPTIMIZATION: Materialize Dask DataFrames once to avoid multiple .compute() calls
+                if DataFrameFactory.is_dask(df):
+                    logger.info(" Materializing Dask DataFrame once for reuse")
+                    df = df.compute()  # Convert to Pandas once
+                    logger.info(f" Materialized to Pandas: {len(df):,} rows")
+                
                 break
             except Exception as e:
                 execution_error = str(e)
@@ -754,9 +1049,19 @@ Generate appropriate SQL query considering the conversation context."""
                 final_sql = self._validate_and_fix_tables(cleaned_sql)
                 logger.info(f"Retry SQL after execution error: {final_sql}")
         
-        # Generate answer
-        answer = self._generate_answer(question, df, final_sql)
-        viz_response = self._should_visualize(question, df)
+        #  Parallel execution: Generate answer and check visualization simultaneously
+        logger.info("  Starting parallel execution: answer generation + visualization check")
+        
+        def task_answer():
+            return self._generate_answer(question, df, final_sql)
+        
+        def task_viz_check():
+            return self._should_visualize(question, df)
+        
+        # Execute both tasks in parallel
+        answer, viz_response = self._execute_parallel([task_answer, task_viz_check])
+        
+        logger.info("  Parallel execution completed")
         
         result = {
             "success": True,
@@ -843,6 +1148,69 @@ Available tables and columns:
             "Rewrite the SQL so it runs successfully and still answers the user's question."
         )
 
+    def _add_safety_limits(self, sql: str, question: str) -> str:
+        """
+        Add automatic limits to prevent memory issues for dashboard queries.
+        
+        Strategy:
+        1. If query has aggregation (GROUP BY, SUM, etc.) -> No limit needed
+        2. If no aggregation + visualization requested -> LIMIT 10000
+        3. If no aggregation + raw data -> LIMIT 1000
+        """
+        sql_upper = sql.upper()
+        
+        # Check if query has aggregation (safe for dashboards)
+        has_aggregation = any(keyword in sql_upper for keyword in [
+            'GROUP BY', 'COUNT(', 'SUM(', 'AVG(', 'MAX(', 'MIN('
+        ])
+        
+        if has_aggregation:
+            logger.info("✅ Query has aggregation - safe for large data")
+            return sql
+        
+        # Check if LIMIT already exists
+        if 'LIMIT' not in sql_upper:
+            # Check if visualization is requested
+            viz_keywords = ['show', 'visualize', 'chart', 'graph', 'plot', 'compare', 'trend']
+            is_viz_request = any(kw in question.lower() for kw in viz_keywords)
+            
+            if is_viz_request:
+                logger.warning(" Visualization query without aggregation - adding LIMIT 10000")
+                sql = sql.rstrip(';') + ' LIMIT 10000'
+            else:
+                logger.warning(" Raw data query - adding LIMIT 1000")
+                sql = sql.rstrip(';') + ' LIMIT 1000'
+        
+        return sql
+    
+    def _validate_result_size(self, sql: str) -> Dict[str, Any]:
+        """
+        Validate query result size before execution.
+        
+        Returns:
+            Dict with 'safe' (bool), 'estimated_rows' (int), and 'suggestion' (str)
+        """
+        estimated_rows = DataFrameFactory.estimate_row_count(sql, self.conn)
+        MAX_DASHBOARD_ROWS = 100_000
+        
+        if estimated_rows > MAX_DASHBOARD_ROWS:
+            logger.error(f"🚨 Query will return {estimated_rows:,} rows - too large for dashboard")
+            
+            sql_upper = sql.upper()
+            has_aggregation = any(kw in sql_upper for kw in ['GROUP BY', 'COUNT(', 'SUM(', 'AVG('])
+            
+            if not has_aggregation:
+                return {
+                    'safe': False,
+                    'estimated_rows': estimated_rows,
+                    'suggestion': 'Add aggregation (GROUP BY) or filters (WHERE) to reduce result size'
+                }
+        
+        return {
+            'safe': True,
+            'estimated_rows': estimated_rows
+        }
+    
     def _extract_sql_filters(self, sql_query: str) -> Dict[str, str]:
         """Extract WHERE clause conditions from SQL query"""
         try:
@@ -868,7 +1236,7 @@ Available tables and columns:
             logger.error(f"Failed to extract filters from SQL: {e}")
             return {}
 
-    def _handle_revisualization(self, question: str, df: pd.DataFrame) -> Dict[str, Any]:
+    def _handle_revisualization(self, question: str, df: UnifiedDataFrame) -> Dict[str, Any]:
         """Handle re-visualization of existing data with filter preservation"""
         
         logger.info("Handling re-visualization request")
@@ -885,7 +1253,7 @@ Available tables and columns:
                 break
         
         # Apply filters to dataframe if they exist
-        filtered_df = df.copy()
+        filtered_df = DataFrameFactory.copy(df)
         if previous_filters:
             logger.info(f"Applying preserved filters: {previous_filters}")
             for col_name, col_value in previous_filters.items():
@@ -926,13 +1294,21 @@ Available tables and columns:
         
         return result
 
-    def _handle_transformation(self, question: str, df: pd.DataFrame) -> Dict[str, Any]:
+    def _handle_transformation(self, question: str, df: UnifiedDataFrame) -> Dict[str, Any]:
         """Handle transformation of existing data (filter, sort, calculate)"""
         
         logger.info("Handling data transformation request")
         
+        # Convert to Pandas for LLM-generated code execution
+        # (LLM generates Pandas code, and exec() is safer with Pandas)
+        if DataFrameFactory.is_dask(df):
+            logger.info("⚠️ Converting Dask to Pandas for transformation")
+            work_df = df.compute()
+        else:
+            work_df = df.copy()
+        
         # Use LLM to determine transformation
-        transform_prompt = f"""Given this DataFrame with columns: {list(df.columns)}
+        transform_prompt = f"""Given this DataFrame with columns: {list(work_df.columns)}
 
 User request: "{question}"
 
@@ -957,13 +1333,13 @@ Example formats:
             elif "```" in code:
                 code = code.split("```")[1].split("```")[0].strip()
             
-            # Execute transformation safely
-            local_vars = {"df": df.copy(), "pd": pd}
+            # Execute transformation safely on Pandas DataFrame
+            local_vars = {"df": work_df, "pd": pd}
             exec(code, {"__builtins__": {}}, local_vars)
             transformed_df = local_vars["df"]
             
             # Generate answer
-            answer = f"I've transformed the data: {code}\n\nResult has {len(transformed_df)} rows."
+            answer = f"I've transformed the data: {code}\n\nResult has {DataFrameFactory.get_length(transformed_df)} rows."
             
             # Check for visualization
             viz_response = self._should_visualize(question, transformed_df)
@@ -996,7 +1372,7 @@ Example formats:
                 "data": df
             }
 
-    def _process_with_existing_data(self, question: str, df: pd.DataFrame) -> Dict[str, Any]:
+    def _process_with_existing_data(self, question: str, df: UnifiedDataFrame) -> Dict[str, Any]:
         """Process question using existing data without new query"""
         
         answer = self._generate_answer(question, df, None)
@@ -1040,10 +1416,16 @@ Example formats:
         df_snapshot = None
         if result.get("data") is not None:
             df = result["data"]
+            # Save the 500-row display dataframe so it can be restored on reload
+            from DataFrameFactory import DataFrameFactory
+            from backend.main import ensure_pandas # reuse the existing cast
+            import json
+            
+            df_display = ensure_pandas(df, max_rows=500)
             df_snapshot = {
-                "columns": list(df.columns),
-                "row_count": len(df),
-                "sample": df.head(3).to_dict() if len(df) > 0 else {}
+                "columns": list(df_display.columns),
+                "rows": json.loads(df_display.to_json(orient="records", date_format="iso")),
+                "row_count": DataFrameFactory.get_length(df)
             }
         
         viz_info = None
@@ -1089,19 +1471,38 @@ Example formats:
             ))
 
     
-    def _retrieve_metadata(self, question: str, top_k: int = 3) -> str:
-        """Retrieve relevant metadata from vector database with caching"""
+    def _get_cached_embedding(self, text: str) -> List[float]:
+        """Get embedding with caching to avoid redundant API calls"""
+        import hashlib
         
-        # Use cached metadata if available (simple keyword matching)
-        cache_key = frozenset(question.lower().split()[:5])  # First 5 words as key
+        # Normalize text for better cache hits
+        normalized = ' '.join(text.lower().split())
+        cache_key = hashlib.md5(normalized.encode()).hexdigest()
+        
+        if cache_key in self._embedding_cache:
+            logger.info("📦 Using cached embedding")
+            return self._embedding_cache[cache_key]
+        
+        embedding = self._get_embedding(text)
+        self._embedding_cache[cache_key] = embedding
+        return embedding
+    
+    def _retrieve_metadata(self, question: str, top_k: int = 3) -> str:
+        """Retrieve relevant metadata from vector database with improved caching"""
+        import hashlib
+        
+        # Better cache key: hash of normalized question
+        normalized_q = ' '.join(sorted(question.lower().split()))
+        cache_key = hashlib.md5(normalized_q.encode()).hexdigest()
+        
         if cache_key in self._metadata_cache:
-            logger.info("Using cached metadata")
+            logger.info("📦 Using cached metadata")
             return self._metadata_cache[cache_key]
         
         try:
             if hasattr(self, 'table_collection') and self.table_collection:
-                # Generate embedding using Ollama (768-dim for nomic-embed-text)
-                query_embedding = self._get_embedding(question)
+                # Use cached embedding function
+                query_embedding = self._get_cached_embedding(question)
                 
                 # Query vector database using embedding 
                 results = self.table_collection.query(
@@ -1410,7 +1811,32 @@ Example formats:
         return summary
 
     def _validate_and_fix_tables(self, sql_query: str) -> str:
-        """Validate table and column names in SQL query and fix if needed"""
+        """Validate table and column names in SQL query and fix if needed (with caching)"""
+        import hashlib
+        
+        # Check cache first - same SQL = same validation result
+        sql_hash = hashlib.md5(sql_query.encode()).hexdigest()
+        if sql_hash in self._sql_validation_cache:
+            logger.info("📦 Using cached SQL validation")
+            return self._sql_validation_cache[sql_hash]
+        
+        # Perform validation
+        result = self._validate_and_fix_tables_impl(sql_query)
+        
+        # Cache the result
+        self._sql_validation_cache[sql_hash] = result
+        
+        # Limit cache size to prevent memory bloat
+        if len(self._sql_validation_cache) > 100:
+            # Remove oldest entries (simple FIFO)
+            keys = list(self._sql_validation_cache.keys())
+            for key in keys[:50]:  # Remove half
+                del self._sql_validation_cache[key]
+        
+        return result
+    
+    def _validate_and_fix_tables_impl(self, sql_query: str) -> str:
+        """Implementation of SQL validation (uncached)"""
         
         cursor = self.conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
@@ -1630,22 +2056,24 @@ Example formats:
     def _generate_answer(
         self,
         question: str,
-        df: pd.DataFrame,
+        df: UnifiedDataFrame,
         sql_query: Optional[str]
     ) -> str:
         """Generate natural language answer from results"""
         
-        if df.empty:
+        if DataFrameFactory.empty_check(df):
             return "No results found for your question."
         
-        data_summary = f"Found {len(df)} rows"
-        if len(df) > 0:
-            data_summary += f" with columns: {', '.join(df.columns.tolist())}"
+        row_count = DataFrameFactory.get_length(df)
+        columns = DataFrameFactory.get_columns(df)
+        data_summary = f"Found {row_count} rows"
+        if row_count > 0:
+            data_summary += f" with columns: {', '.join(columns)}"
         
-        # Provide a larger sample when results are small to enable accurate summaries.
-        sample_df = df if len(df) <= 30 else df.head(10)
+        # Convert to Pandas for display (sample if large)
+        sample_df = ensure_pandas(df, max_rows=30)
         sample_data = sample_df.to_string(index=False)
-        column_types = ", ".join([f"{col}({str(dtype)})" for col, dtype in df.dtypes.items()])
+        column_types = ", ".join([f"{col}({str(dtype)})" for col, dtype in sample_df.dtypes.items()])
 
         
         answer_prompt = f"""You are a careful data analyst. Answer using ONLY the data shown below.
@@ -1683,10 +2111,11 @@ Example formats:
             logger.error(f"Error generating answer: {e}")
             return f"Query executed successfully. {data_summary}"
 
-    def _should_visualize(self, question: str, df: pd.DataFrame) -> VisualizationResponse:
+    def _should_visualize(self, question: str, df: UnifiedDataFrame) -> VisualizationResponse:
         """Determine if and how to visualize the results"""
         
-        if df.empty or len(df) < 2:
+        row_count = DataFrameFactory.get_length(df)
+        if DataFrameFactory.empty_check(df) or row_count < 2:
             return VisualizationResponse(
                 should_visualize=False,
                 primary_chart="none",
@@ -1710,17 +2139,22 @@ Example formats:
         try:
             parser = PydanticOutputParser(pydantic_object=VisualizationResponse)
             
+            # Get sample data for LLM (ensure Pandas)
+            sample_df = ensure_pandas(df, max_rows=5)
+            columns = DataFrameFactory.get_columns(df)
+            numeric_cols = sample_df.select_dtypes(include=['number']).columns.tolist()
+            
             viz_prompt = f"""Analyze this data and determine if visualization would be helpful.
 
 Question: {question}
 
 Data info:
-- Rows: {len(df)}
-- Columns: {', '.join(df.columns.tolist())}
-- Numeric columns: {', '.join(df.select_dtypes(include=['number']).columns.tolist())}
+- Rows: {row_count}
+- Columns: {', '.join(columns)}
+- Numeric columns: {', '.join(numeric_cols)}
 
 Sample data:
-{df.head(5).to_string()}
+{sample_df.to_string()}
 
 {parser.get_format_instructions()}
 
@@ -1744,16 +2178,45 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
         q_lower = question.lower()
         columns = list(result_df.columns)
         
+        # Identify column types
+        categorical_cols = []
+        numeric_cols = []
+        count_cols = []
+        
+        for col in columns:
+            col_lower = col.lower()
+            if result_df[col].dtype in ['object', 'string']:
+                categorical_cols.append(col)
+            elif result_df[col].dtype in ['int64', 'float64', 'int32', 'float32']:
+                numeric_cols.append(col)
+                # Check if it's a count-like column
+                if any(kw in col_lower for kw in ['count', 'total', 'sum', 'num']):
+                    count_cols.append(col)
+        
+        # Detect grouped bar chart pattern: 2+ categorical columns + 1 numeric (count) column
+        # This is for queries like "show count by gender and diabetic status"
+        if len(categorical_cols) >= 2 and len(numeric_cols) >= 1:
+            x_axis = categorical_cols[0]
+            color_by = categorical_cols[1]
+            y_axis = count_cols[0] if count_cols else numeric_cols[0]
+            
+            logger.info(f"Detected grouped bar chart pattern: x={x_axis}, color={color_by}, y={y_axis}")
+            
+            return VisualizationResponse(
+                should_visualize=True,
+                chart_types=['bar', 'multiple_bar'],
+                primary_chart='bar',
+                x_axis=x_axis,
+                y_axis=y_axis,
+                color_by=color_by,
+                title=f'{y_axis} by {x_axis} and {color_by}',
+                visualization_rationale='Grouped bar chart for multi-category comparison'
+            )
+        
         # Detect box plot request
         if 'box' in q_lower or 'distribution' in q_lower:
-            category_col = None
-            numeric_col = None
-            
-            for col in columns:
-                if result_df[col].dtype in ['object', 'string']:
-                    category_col = col
-                elif result_df[col].dtype in ['int64', 'float64']:
-                    numeric_col = col
+            category_col = categorical_cols[0] if categorical_cols else None
+            numeric_col = numeric_cols[0] if numeric_cols else None
             
             # Check if we have multiple values per category (needed for box plots)
             if category_col and numeric_col:
@@ -1782,14 +2245,40 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                 visualization_rationale='Box plot for distribution analysis'
             )
         
-        # Default bar chart
+        # Detect pie chart request
+        if 'pie' in q_lower:
+            return VisualizationResponse(
+                should_visualize=True,
+                chart_types=['pie'],
+                primary_chart='pie',
+                x_axis=categorical_cols[0] if categorical_cols else columns[0],
+                y_axis=numeric_cols[0] if numeric_cols else (columns[1] if len(columns) > 1 else None),
+                color_by=None,
+                title='Distribution Chart',
+                visualization_rationale='Pie chart for proportion analysis'
+            )
+        
+        # Default bar chart with color grouping if 2 categorical columns
+        if len(categorical_cols) >= 2 and numeric_cols:
+            return VisualizationResponse(
+                should_visualize=True,
+                chart_types=['bar'],
+                primary_chart='bar',
+                x_axis=categorical_cols[0],
+                y_axis=numeric_cols[0],
+                color_by=categorical_cols[1],
+                title='Data Visualization',
+                visualization_rationale='Bar chart with grouping for comparison'
+            )
+        
+        # Simple bar chart fallback
         return VisualizationResponse(
             should_visualize=True,
             chart_types=['bar'],
             primary_chart='bar',
             x_axis=columns[0] if len(columns) > 0 else None,
             y_axis=columns[1] if len(columns) > 1 else None,
-            color_by=None,
+            color_by=categorical_cols[1] if len(categorical_cols) > 1 else None,
             title='Data Visualization',
             visualization_rationale='Default bar chart visualization'
         )
@@ -1816,14 +2305,15 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
 
     def _create_visualization(
         self,
-        df: pd.DataFrame,
+        df: UnifiedDataFrame,
         viz_response: VisualizationResponse
     ) -> Optional[go.Figure]:
         """
         Create visualization based on recommendation.
+        Enhanced to handle both Pandas and Dask DataFrames.
         
         Args:
-            df (pd.DataFrame): The data to visualize.
+            df (UnifiedDataFrame): The data to visualize (Pandas or Dask).
             viz_response (VisualizationResponse): The visualization configuration.
             
         Returns:
@@ -1831,6 +2321,17 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
         """
         
         try:
+            # ===== DASK COMPATIBILITY: Convert to Pandas for Plotly =====
+            if DataFrameFactory.is_dask(df):
+                total_rows = DataFrameFactory.get_length(df)
+                if total_rows > 10_000:
+                    logger.info(f"📉 Sampling 10,000 rows from {total_rows:,} for visualization")
+                    df = df.head(10_000, npartitions=-1)
+                else:
+                    logger.info(f"🔄 Converting {total_rows:,} Dask rows to Pandas for visualization")
+                    df = df.compute()
+            # ===== END DASK COMPATIBILITY =====
+            
             import plotly.express as px
             from pandas.api.types import is_numeric_dtype
             
@@ -1965,13 +2466,40 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                     if color_col and not color_by:
                         color_by = color_col
             
+            # Report-ready formatting helper
+            def format_title(col_name: str) -> str:
+                if not isinstance(col_name, str):
+                    return str(col_name)
+                # Convert snake_case or camelCase to Title Case spaces
+                s = col_name.replace("_", " ")
+                # Capitalize each word (Title Case)
+                return " ".join([word.capitalize() for word in s.split()])
+
+            # Pre-compute layout labels for axes and tooltips
+            custom_labels = {}
+            for col in df.columns:
+                custom_labels[col] = format_title(col)
+            
+            # Helper to generate kwargs for px charts
+            def get_px_kwargs(base_kwargs):
+                base_kwargs["labels"] = custom_labels
+                # If title wasn't explicitly provided by LLM, let Plotly auto-generate it 
+                # or use a default formatted one
+                if title == "Data Visualization" or not title:
+                    # Plotly Express will use the custom_labels for the auto-title
+                    pass
+                else:
+                    base_kwargs["title"] = title
+                return base_kwargs
+
             if chart_type == "bar":
                 fig = px.bar(
                     df,
-                    x=x_axis,
-                    y=y_axis,
-                    color=color_by,
-                    title=title
+                    **get_px_kwargs({
+                        "x": x_axis,
+                        "y": y_axis,
+                        "color": color_by,
+                    })
                 )
                 # Ensure legend shows when using color grouping
                 if color_by:
@@ -1987,12 +2515,17 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                         var_name='Series',
                         value_name='Value'
                     )
+                    melted_labels = custom_labels.copy()
+                    melted_labels['Series'] = 'Category'
+                    melted_labels['Value'] = 'Value'
+                    
                     fig = px.bar(
                         df_melted,
                         x=x_axis,
                         y='Value',
                         color='Series',
                         barmode='group',
+                        labels=melted_labels,
                         title=title
                     )
                     fig.update_layout(showlegend=True)
@@ -2000,11 +2533,12 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                     # Single y column with color grouping
                     fig = px.bar(
                         df,
-                        x=x_axis,
-                        y=y_axis if not isinstance(y_axis, list) else y_axis[0],
-                        color=color_by,
-                        barmode='group',
-                        title=title
+                        **get_px_kwargs({
+                            "x": x_axis,
+                            "y": y_axis if not isinstance(y_axis, list) else y_axis[0],
+                            "color": color_by,
+                            "barmode": "group"
+                        })
                     )
                     if color_by:
                         fig.update_layout(showlegend=True)
@@ -2012,11 +2546,12 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
             elif chart_type == "line":
                 fig = px.line(
                     df,
-                    x=x_axis,
-                    y=y_axis,
-                    color=color_by,
-                    title=title,
-                    markers=True
+                    **get_px_kwargs({
+                        "x": x_axis,
+                        "y": y_axis,
+                        "color": color_by,
+                        "markers": True
+                    })
                 )
             
             elif chart_type == "pie":
@@ -2031,9 +2566,10 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                 
                 fig = px.pie(
                     df_pie,
-                    names=x_axis,
-                    values=y_axis,
-                    title=title
+                    **get_px_kwargs({
+                        "names": x_axis,
+                        "values": y_axis
+                    })
                 )
                 # Ensure legend is visible
                 fig.update_traces(textposition='inside', textinfo='percent+label')
@@ -2051,10 +2587,11 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
             elif chart_type == "scatter":
                 fig = px.scatter(
                     df,
-                    x=x_axis,
-                    y=y_axis,
-                    color=color_by,
-                    title=title
+                    **get_px_kwargs({
+                        "x": x_axis,
+                        "y": y_axis,
+                        "color": color_by
+                    })
                 )
             
             elif chart_type == "histogram":
@@ -2069,7 +2606,7 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                 # render a bar chart instead of a numeric histogram.
                 if x_col and x_col in df.columns and (not is_numeric_dtype(df[x_col]) or y_col):
                     if y_col and y_col in df.columns and is_numeric_dtype(df[y_col]):
-                        fig = px.bar(df, x=x_col, y=y_col, title=title)
+                        fig = px.bar(df, **get_px_kwargs({"x": x_col, "y": y_col}))
                     else:
                         # No usable y column; compute frequency counts
                         counts_df = (
@@ -2077,9 +2614,11 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                             .astype(str)
                             .value_counts(dropna=False)
                             .rename_axis(x_col)
-                            .reset_index(name="count")
+                            .reset_index(name="Count")
                         )
-                        fig = px.bar(counts_df, x=x_col, y="count", title=title)
+                        counts_labels = custom_labels.copy()
+                        counts_labels["Count"] = "Count"
+                        fig = px.bar(counts_df, x=x_col, y="Count", labels=counts_labels, title=title)
 
                     order = infer_range_category_order(df[x_col])
                     if order:
@@ -2087,8 +2626,7 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                 else:
                     fig = px.histogram(
                         df,
-                        x=x_col,
-                        title=title
+                        **get_px_kwargs({"x": x_col})
                     )
             
             elif chart_type == "box":
@@ -2099,30 +2637,32 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                     counts = df.groupby(x_col).size()
                     if (counts < 4).all():
                         logger.warning("Insufficient data for box plot, using bar chart")
-                        fig = px.bar(df, x=x_col, y=y_col, title=title)
+                        fig = px.bar(df, **get_px_kwargs({"x": x_col, "y": y_col}))
                     else:
                         fig = px.box(
                             df,
-                            x=x_col,
-                            y=y_col,
-                            color=x_col,
-                            title=title,
-                            points="outliers"
+                            **get_px_kwargs({
+                                "x": x_col,
+                                "y": y_col,
+                                "color": x_col,
+                                "points": "outliers"
+                            })
                         )
                         fig.update_traces(
                             marker=dict(size=4, opacity=0.6),
                             boxmean='sd'
                         )
                 else:
-                    fig = px.box(df, y=y_col, title=title)
+                    fig = px.box(df, **get_px_kwargs({"y": y_col}))
             
             else:
                 logger.warning(f"Unknown chart type: {chart_type}, defaulting to bar")
                 fig = px.bar(
                     df,
-                    x=x_axis,
-                    y=y_axis,
-                    title=title
+                    **get_px_kwargs({
+                        "x": x_axis,
+                        "y": y_axis
+                    })
                 )
 
             # Apply natural ordering for range-like categorical x axes where possible
@@ -2134,9 +2674,11 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
             fig.update_layout(
                 template="plotly",
                 title_font_size=16,
+                font=dict(family="system-ui, -apple-system, sans-serif", size=13),
                 showlegend=True,
                 hovermode='closest',
                 height=500,
+                margin=dict(t=60, r=20, l=60, b=60, autoexpand=True),
                 legend=dict(
                     orientation="v",
                     yanchor="top",
@@ -2144,13 +2686,14 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
                     xanchor="left",
                     x=1.01,
                     bgcolor="rgba(255, 255, 255, 0.8)",
-                    bordercolor="rgba(0, 0, 0, 0.2)",
+                    bordercolor="rgba(0, 0, 0, 0.1)",
                     borderwidth=1
                 )
             )
             
-            fig.update_xaxes(showgrid=True, gridwidth=1, gridcolor='LightGray')
-            fig.update_yaxes(showgrid=True, gridwidth=1, gridcolor='LightGray')
+            # `automargin=True` is the key fix to prevent labels from being cropped
+            fig.update_xaxes(showgrid=False, gridwidth=1, gridcolor='LightGray', automargin=True, title_standoff=15)
+            fig.update_yaxes(showgrid=True, gridwidth=1, gridcolor='LightGray', automargin=True, title_standoff=15)
             
             return fig
         except Exception as e:
@@ -2191,7 +2734,12 @@ Available chart types: bar, line, pie, scatter, histogram, box, multiple_bar"""
         return self.conversation_state.export_conversation()
 
     def close(self):
-        """Close database connection"""
+        """Close database connection and cleanup resources"""
         if self.conn:
             self.conn.close()
-        logger.info("Database connection closed")
+            logger.info("Database connection closed")
+        
+        # Shutdown parallel executor
+        if hasattr(self, '_executor'):
+            self._executor.shutdown(wait=True)
+            logger.info("✅ Parallel executor closed")

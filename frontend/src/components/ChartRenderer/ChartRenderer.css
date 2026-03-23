@@ -1,0 +1,53 @@
+.chart-container {
+  margin: 12px 0;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-card);
+}
+
+.chart-container .js-plotly-plot {
+  width: 100% !important;
+}
+
+.chart-container .plotly .modebar {
+  background: transparent !important;
+}
+
+/* Error fallback */
+.chart-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  margin: 12px 0;
+  border: 1px dashed var(--border-secondary);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 13px;
+  gap: 8px;
+}
+
+.chart-error-icon {
+  font-size: 24px;
+}
+
+.chart-error-retry {
+  margin-top: 4px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.chart-error-retry:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+

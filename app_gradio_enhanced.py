@@ -10,7 +10,8 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from QueryAgent_Ollama_Enhanced import QueryAgentEnhanced
-from conversation_manager import ConversationState
+from conversation_manager import ConversationState, parse_datetime
+from dataframe_factory import DataFrameFactory, ensure_pandas, get_backend_name
 
 # Load environment variables from .env file
 load_dotenv()
@@ -69,7 +70,7 @@ def get_conversation_list() -> List[Tuple[str, str]]:
             # Format date
             ts = data.get('start_time', datetime.now().isoformat())
             try:
-                dt = datetime.fromisoformat(ts)
+                dt = parse_datetime(ts)
                 date_str = dt.strftime("%m/%d %H:%M")
             except Exception:
                 date_str = ""
@@ -282,8 +283,15 @@ def process_question(question: str, history: List):
         # Get response from agent
         result = agent.answer_question_with_context(question)
         
+        # Add backend info to show which processing method was used
+        backend_info = ""
+        if result.get('data') is not None:
+            backend = get_backend_name(result['data'])
+            row_count = DataFrameFactory.get_length(result['data'])
+            backend_info = f"\n\n_Processing: {backend} ({row_count:,} rows)_"
+        
         # 1. Text Answer
-        answer_text = result['answer']
+        answer_text = result['answer'] + backend_info
         if result.get('sql_query'):
             answer_text += f"\n\n**Generated SQL:**\n```sql\n{result['sql_query']}\n```"
         
@@ -300,11 +308,12 @@ def process_question(question: str, history: List):
         
         # 3. Data Table
         df = result.get("data")
-        if df is not None and not df.empty:
-            # Limit rows for display
-            df_display = df.head(100)
+        if df is not None and not DataFrameFactory.empty_check(df):
+            # Convert to Pandas for display and limit rows
+            df_display = ensure_pandas(df, max_rows=100)
             html_table = df_display.to_html(classes='data-table', index=False, border=0)
-            table_msg = f'<div class="table-container"><details open><summary>Data Preview ({len(df)} rows)</summary>{html_table}</details></div>'
+            total_rows = DataFrameFactory.get_length(df)
+            table_msg = f'<div class="table-container"><details open><summary>Data Preview ({total_rows:,} rows)</summary>{html_table}</details></div>'
             history.append((None, table_msg))
         
         # Save conversation
@@ -416,6 +425,7 @@ with gr.Blocks(title="Data Chat", css=custom_css, theme=gr.themes.Soft(), fill_h
                         label="Model", 
                         choices=[
                             "qwen2.5:7b", 
+                            "qwen2.5:14b",
                             "qwen2.5-coder:7b", 
                             "llama3.2:3b", 
                             "gemma3:4b", 

@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 
 
 # analysis of a single database table.
-
 class MetadataResponse(BaseModel):
     """Metadata response model"""
     table_name: str = Field(description="Table name")    # confirms which table the AI is currently analyzing
